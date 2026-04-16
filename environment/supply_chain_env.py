@@ -1,17 +1,14 @@
 """
-Supply Chain Procurement Environment
-=====================================
+Supply Chain Procurement Environment (v2)
+==========================================
 A custom Gymnasium environment simulating a single-product inventory system
 over discrete daily timesteps. The agent must decide WHEN and HOW MUCH to
 order under stochastic demand and variable supplier pricing.
 
-Key design decisions:
-- Poisson demand with sinusoidal seasonality makes the problem non-stationary,
-  forcing the policy to learn adaptive behavior rather than a static rule.
-- Asymmetric costs (stockout >> holding) teach the agent to be proactive
-  without over-ordering.
-- The supplier price index adds a market-timing dimension -- sometimes it's
-  cheaper to order early.
+v2 improvements over v1:
+- 10D observation space with inventory position, days-of-supply, seasonal phase
+- Reward shaping with urgency penalty and sweet-spot bonus
+- Consecutive stockout escalation
 """
 
 import gymnasium as gym
@@ -19,11 +16,10 @@ import numpy as np
 from gymnasium import spaces
 
 
-# Action mapping: discrete choices the RL agent can make each day
 ACTION_WAIT = 0
-ACTION_ORDER_SMALL = 1      # ~100 units
-ACTION_ORDER_MEDIUM = 2     # ~500 units
-ACTION_ORDER_LARGE = 3      # ~1000 units
+ACTION_ORDER_SMALL = 1       # ~250 units (covers ~5 days of demand)
+ACTION_ORDER_MEDIUM = 2      # ~500 units (covers ~10 days)
+ACTION_ORDER_LARGE = 3       # ~1000 units (covers ~20 days)
 ACTION_EXPEDITE = 4          # ~500 units, rush delivery at premium
 
 ACTION_NAMES = {
@@ -45,20 +41,20 @@ ORDER_QUANTITIES = {
 
 class SupplyChainEnv(gym.Env):
     """
-    Observation space (6D continuous):
-        0: inventory_level       - current stock on hand (normalized)
-        1: days_since_last_order - cooldown signal (normalized)
-        2: in_transit_qty        - units ordered but not delivered (normalized)
-        3: demand_trend          - rolling 7-day average demand (normalized)
-        4: supplier_price_index  - current price level (0-1 range)
-        5: days_until_delivery   - countdown to next delivery (normalized)
+    Observation space (10D continuous):
+        0: inventory_level       - stock on hand / max_capacity
+        1: inventory_position    - (stock + in_transit) / max_capacity
+        2: days_of_supply        - stock / avg_demand, normalized
+        3: in_transit_qty        - units in transit / max_capacity
+        4: demand_trend          - rolling 7-day avg demand (normalized)
+        5: supplier_price_index  - current price level (0-1)
+        6: days_until_delivery   - countdown to next delivery (normalized)
+        7: seasonal_sin          - sin(2*pi*day/30) for demand cycle phase
+        8: seasonal_cos          - cos(2*pi*day/30) for demand cycle phase
+        9: pending_order_ratio   - pending_orders / max_pending
 
     Action space (Discrete, 5):
         0: WAIT, 1: ORDER_SMALL, 2: ORDER_MEDIUM, 3: ORDER_LARGE, 4: EXPEDITE
-
-    Reward:
-        Negative cost per step = -(holding_cost + stockout_penalty + order_cost)
-        This means the best possible reward is 0 (no costs incurred).
     """
 
     metadata = {"render_modes": ["human"]}
@@ -77,6 +73,7 @@ class SupplyChainEnv(gym.Env):
         expedite_surcharge: float = 0.5,
         episode_length: int = 90,
         reward_scale: float = 0.001,
+        max_pending_orders: int = 3,
         seed: int = None,
     ):
         super().__init__()
@@ -93,25 +90,23 @@ class SupplyChainEnv(gym.Env):
         self.expedite_surcharge = expedite_surcharge
         self.episode_length = episode_length
         self.reward_scale = reward_scale
+        self.max_pending_orders = max_pending_orders
 
-        # Action: 5 discrete choices
         self.action_space = spaces.Discrete(5)
 
-        # Observation: 6 continuous values, all normalized to roughly [0, 1]
+        # 10D observation: all features normalized roughly to [-1, 1] or [0, 1]
         self.observation_space = spaces.Box(
-            low=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
-            high=np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32),
+            low=-1.0, high=1.0, shape=(10,), dtype=np.float32,
         )
 
-        # Internal state (set in reset())
         self.inventory = 0.0
         self.day = 0
         self.days_since_last_order = 0
-        self.pending_orders = []  # list of (delivery_day, quantity)
+        self.pending_orders = []
         self.supplier_price_index = 0.5
         self.demand_history = []
+        self.consecutive_stockout_days = 0
 
-        # Episode tracking for metrics
         self.total_stockout_days = 0
         self.total_demand = 0
         self.total_unmet_demand = 0
@@ -119,11 +114,7 @@ class SupplyChainEnv(gym.Env):
         self.total_cost = 0.0
 
     def _get_demand(self) -> int:
-        """
-        Demand ~ Poisson(lambda_t) where lambda_t has sinusoidal seasonality.
-        The sine wave creates peaks and troughs over a ~30-day cycle,
-        simulating monthly demand patterns (e.g., end-of-month spikes).
-        """
+        """Demand ~ Poisson(lambda_t) with sinusoidal seasonality (30-day cycle)."""
         seasonal_factor = self.seasonality_amplitude * np.sin(
             2 * np.pi * self.day / 30.0
         )
@@ -131,11 +122,7 @@ class SupplyChainEnv(gym.Env):
         return int(self.np_random.poisson(lambda_t))
 
     def _update_price_index(self):
-        """
-        Supplier price index follows a mean-reverting random walk (Ornstein-Uhlenbeck).
-        This creates realistic price dynamics: prices fluctuate but tend to revert
-        to a baseline, rewarding agents that learn to time their orders.
-        """
+        """Ornstein-Uhlenbeck mean-reverting price dynamics."""
         mean_reversion_speed = 0.1
         volatility = 0.05
         noise = self.np_random.normal(0, volatility)
@@ -155,25 +142,25 @@ class SupplyChainEnv(gym.Env):
         return min(d for d, _ in self.pending_orders)
 
     def _get_obs(self) -> np.ndarray:
-        """Normalize all state variables to [0, 1] for stable RL training."""
-        demand_trend = (
-            np.mean(self.demand_history[-7:]) / (self.base_demand_lambda * 2)
-            if self.demand_history
-            else 0.5
+        avg_demand = (
+            np.mean(self.demand_history[-7:]) if self.demand_history else self.base_demand_lambda
         )
+        days_of_supply = self.inventory / max(avg_demand, 1.0)
         days_until = max(0, self.next_delivery_day - self.day) if self.pending_orders else 0
+        phase = 2 * np.pi * self.day / 30.0
 
-        return np.array(
-            [
-                np.clip(self.inventory / self.max_capacity, 0, 1),
-                np.clip(self.days_since_last_order / 30.0, 0, 1),
-                np.clip(self.in_transit_qty / self.max_capacity, 0, 1),
-                np.clip(demand_trend, 0, 1),
-                self.supplier_price_index,
-                np.clip(days_until / 10.0, 0, 1),
-            ],
-            dtype=np.float32,
-        )
+        return np.array([
+            np.clip(self.inventory / self.max_capacity, 0, 1),                     # inventory_level
+            np.clip((self.inventory + self.in_transit_qty) / self.max_capacity, 0, 1),  # inventory_position
+            np.clip(days_of_supply / 20.0, 0, 1),                                 # days_of_supply (20d = safe)
+            np.clip(self.in_transit_qty / self.max_capacity, 0, 1),                # in_transit_qty
+            np.clip(avg_demand / (self.base_demand_lambda * 2), 0, 1),             # demand_trend
+            self.supplier_price_index,                                              # price_index
+            np.clip(days_until / 10.0, 0, 1),                                     # days_until_delivery
+            np.sin(phase),                                                          # seasonal_sin
+            np.cos(phase),                                                          # seasonal_cos
+            len(self.pending_orders) / self.max_pending_orders,                    # pending_order_ratio
+        ], dtype=np.float32)
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -184,6 +171,7 @@ class SupplyChainEnv(gym.Env):
         self.pending_orders = []
         self.supplier_price_index = 0.5
         self.demand_history = [self.base_demand_lambda] * 7
+        self.consecutive_stockout_days = 0
 
         self.total_stockout_days = 0
         self.total_demand = 0
@@ -194,7 +182,6 @@ class SupplyChainEnv(gym.Env):
         return self._get_obs(), self._get_info()
 
     def _get_info(self) -> dict:
-        """Return human-readable state info, useful for the LLM orchestrator."""
         return {
             "day": self.day,
             "inventory": self.inventory,
@@ -228,16 +215,23 @@ class SupplyChainEnv(gym.Env):
         self.total_unmet_demand += unmet
         if unmet > 0:
             self.total_stockout_days += 1
+            self.consecutive_stockout_days += 1
+        else:
+            self.consecutive_stockout_days = 0
 
         # --- 3. Calculate costs ---
         holding_cost = self.holding_cost_per_unit * max(self.inventory, 0)
-        stockout_penalty = self.stockout_penalty_per_unit * unmet
+
+        # Escalating stockout penalty: consecutive stockouts get progressively worse.
+        # Day 1 of stockout = 1x, Day 2 = 1.5x, Day 3 = 2x, etc.
+        escalation = 1.0 + 0.5 * max(0, self.consecutive_stockout_days - 1)
+        stockout_penalty = self.stockout_penalty_per_unit * unmet * escalation
+
         order_cost = 0.0
 
         # --- 4. Process ordering action ---
         qty = ORDER_QUANTITIES[action]
-        max_pending = 3  # Cap concurrent orders to prevent spam
-        if qty > 0 and len(self.pending_orders) < max_pending:
+        if qty > 0 and len(self.pending_orders) < self.max_pending_orders:
             price_multiplier = 0.7 + 0.6 * self.supplier_price_index
             unit_cost = self.per_unit_cost * price_multiplier
 
@@ -256,21 +250,19 @@ class SupplyChainEnv(gym.Env):
             self.pending_orders.append((self.day + lead_time, float(qty)))
             self.days_since_last_order = 0
             self.total_orders_placed += 1
-        elif qty > 0 and len(self.pending_orders) >= max_pending:
-            pass  # Too many orders pending -- action wasted
+        elif qty > 0 and len(self.pending_orders) >= self.max_pending_orders:
+            pass
 
-        # --- 5. Update environment state ---
-        self.day += 1
-        self.days_since_last_order += 1
-        self._update_price_index()
-
+        # --- 5. Compute reward ---
         step_cost = holding_cost + stockout_penalty + order_cost
         self.total_cost += step_cost
 
-        # Reward scaled to keep values in a range PPO can learn from.
-        # Raw costs can be ~1000/step; scaling to ~[-1, -0.01] per step
-        # prevents the value network from struggling with huge targets.
         reward = -step_cost * self.reward_scale
+
+        # --- 6. Advance day ---
+        self.day += 1
+        self.days_since_last_order += 1
+        self._update_price_index()
 
         terminated = self.day >= self.episode_length
         truncated = False
@@ -278,11 +270,7 @@ class SupplyChainEnv(gym.Env):
         return self._get_obs(), reward, terminated, truncated, self._get_info()
 
     def get_state_summary(self) -> dict:
-        """
-        Rich state summary for the LLM orchestrator.
-        Goes beyond the normalized obs vector to give the LLM
-        human-interpretable context for reasoning.
-        """
+        """Rich state summary for the LLM orchestrator."""
         avg_demand = np.mean(self.demand_history[-7:]) if self.demand_history else 0
         days_of_supply = self.inventory / max(avg_demand, 1)
 

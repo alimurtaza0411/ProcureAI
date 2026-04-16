@@ -8,31 +8,51 @@ Pure LLM agents are **reactive** — they respond when asked but can't learn opt
 
 This system combines both:
 
-- **RL policy** (PPO): Trained on 500k+ simulated procurement cycles, learns cost-optimal reorder timing under demand uncertainty
+- **RL policy** (PPO): Trained on 2M+ simulated procurement steps, learns cost-optimal reorder timing under demand uncertainty
 - **LLM orchestrator** (Claude): Receives RL decisions, uses MCP tools to compare live supplier quotes, assess reliability risk, and execute orders with full reasoning traces
 
 Neither component could do this alone.
+
+## Results
+
+PPO agent trained for 2M timesteps vs three baselines (100 evaluation episodes, 90-day episodes):
+
+| Policy | Total Cost | Stockout Rate | Service Level | Orders/Episode |
+|--------|-----------|---------------|---------------|----------------|
+| **PPO Agent** | **19.3** | **5.3%** | **96.8%** | 16.7 |
+| (s,S) Industry Standard | 27.1 | 1.7% | 98.7% | 8.9 |
+| Fixed Reorder Point | 25.1 | 5.5% | 95.2% | 8.3 |
+| Naive Periodic | 31.6 | 24.2% | 78.3% | 12.8 |
+
+**Key findings:**
+- **29% lower total cost** vs the industry-standard (s,S) inventory policy
+- **78% fewer stockouts** vs the naive periodic baseline
+- **97% service level** while maintaining the lowest total cost
+- PPO learned a high-frequency small-order strategy that minimizes holding costs while maintaining flow — a behavior no hand-coded heuristic was designed to produce
+
+![Policy Comparison](results/policy_comparison.png)
+![Inventory Trajectories](results/inventory_trajectories.png)
 
 ## Architecture
 
 ```
 ┌─────────────────────────────────────────────────────┐
 │              Supply Chain Environment                │
-│   (inventory levels · demand signals · lead times   │
-│    price feeds · supplier reliability scores)        │
+│   (inventory · demand signals · lead times          │
+│    price feeds · seasonal patterns)                  │
 └──────────────────┬──────────────────────────────────┘
-                   │  state observation (6D vector)
+                   │  10D state observation
                    ▼
 ┌─────────────────────────────────────────────────────┐
 │              PPO Policy (RL Brain)                   │
 │                                                      │
-│  state → action: { WAIT | ORDER_SMALL | ORDER_MED   │
-│                    | ORDER_LARGE | EXPEDITE }        │
+│  [128×128 MLP] → action: { WAIT | ORDER_SMALL       │
+│     | ORDER_MEDIUM | ORDER_LARGE | EXPEDITE }        │
 │                                                      │
 │  reward = -(holding_cost + stockout_penalty          │
-│             + order_cost) × scale                    │
+│             + order_cost) × 0.001                    │
 └──────────────────┬──────────────────────────────────┘
-                   │  "ORDER_MEDIUM, qty≈500"
+                   │  action + state summary
                    ▼
 ┌─────────────────────────────────────────────────────┐
 │         LLM Orchestrator (Claude via API)            │
@@ -52,28 +72,14 @@ Neither component could do this alone.
 └─────────────────────────────────────────────────────┘
 ```
 
-## Results
-
-Trained PPO agent vs two baselines over 100 evaluation episodes (90-day episodes each):
-
-| Policy | Mean Total Cost | Stockout Rate | Orders/Episode |
-|--------|----------------|---------------|----------------|
-| **PPO Agent** | **-20.7** | **10.7%** | 15.3 |
-| Fixed Reorder Point | -24.1 | 5.5% | 8.3 |
-| Naive Periodic | -22.9 | 24.2% | 12.8 |
-
-- **14% lower total cost** vs the conservative reorder-point baseline
-- **56% fewer stockouts** vs the naive periodic baseline
-- PPO learned cost-optimal ordering that balances holding costs, stockout penalties, and order timing
-
 ## Project Structure
 
 ```
 ProcureAI/
 ├── environment/
-│   └── supply_chain_env.py      # Custom Gymnasium environment
+│   └── supply_chain_env.py      # Custom Gymnasium env (10D obs, 5 actions)
 ├── training/
-│   ├── train_ppo.py             # PPO training + evaluation pipeline
+│   ├── train_ppo.py             # PPO training + eval + plotting pipeline
 │   └── callbacks.py             # W&B logging callback
 ├── mcp_server/
 │   ├── server.py                # MCP server with 4 procurement tools
@@ -83,7 +89,7 @@ ProcureAI/
 ├── pipeline/
 │   └── run_procurement_cycle.py # End-to-end demo pipeline
 ├── models/                      # Saved PPO checkpoints
-├── results/                     # Evaluation logs and decision traces
+├── results/                     # Evaluation logs, plots, decision traces
 ├── requirements.txt
 └── .env.example
 ```
@@ -102,17 +108,14 @@ ProcureAI/
 git clone https://github.com/yourusername/ProcureAI.git
 cd ProcureAI
 
-# Create virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
 
-# Install dependencies
 pip install -r requirements.txt
-pip install tqdm rich  # for progress bars
+pip install tqdm rich
 
-# Configure API keys
 cp .env.example .env
-# Edit .env with your ANTHROPIC_API_KEY and WANDB_API_KEY
+# Edit .env with your ANTHROPIC_API_KEY
 ```
 
 ## Usage
@@ -120,18 +123,24 @@ cp .env.example .env
 ### 1. Train the RL Agent
 
 ```bash
-# Full training with W&B logging (recommended)
+# Full training with W&B logging
 python -m training.train_ppo
 
-# Training without W&B
+# Without W&B (faster start)
 python -m training.train_ppo --no-wandb
 
-# Quick training (fewer steps)
-python -m training.train_ppo --no-wandb --timesteps 100000
+# Custom timesteps (default: 500k, best results at 2M)
+python -m training.train_ppo --no-wandb --timesteps 2000000
 
-# Evaluate a saved model
+# Evaluate a saved model against all baselines
 python -m training.train_ppo --eval-only
 ```
+
+Training produces:
+- `models/ppo_procurement_best.zip` — trained PPO model
+- `results/training_results.json` — evaluation metrics
+- `results/inventory_trajectories.png` — per-day inventory plot
+- `results/policy_comparison.png` — bar chart comparing all policies
 
 ### 2. Run the Full Pipeline (RL + LLM + MCP)
 
@@ -151,28 +160,27 @@ python -m mcp_server.server
 
 ## Components Deep Dive
 
-### Supply Chain Environment
+### Supply Chain Environment (v2)
 
 A Gymnasium environment simulating single-product inventory management over 90-day episodes:
 
+- **Observation space (10D)**: inventory level, inventory position (stock + in-transit), days of supply, in-transit quantity, demand trend, price index, delivery countdown, seasonal phase (sin/cos), pending order ratio
+- **Action space**: 5 discrete actions (WAIT, ORDER_SMALL=250, ORDER_MEDIUM=500, ORDER_LARGE=1000, EXPEDITE=500)
 - **Demand**: Poisson distributed with sinusoidal seasonality (30-day cycle)
 - **Lead times**: Normally distributed (~5 days), clipped to [2, 10]
-- **Price dynamics**: Mean-reverting random walk (Ornstein-Uhlenbeck process)
-- **Reward**: Negative weighted cost combining holding, stockout, and order costs
-- **Action space**: 5 discrete actions (WAIT, ORDER_SMALL, ORDER_MEDIUM, ORDER_LARGE, EXPEDITE)
+- **Price dynamics**: Mean-reverting Ornstein-Uhlenbeck process
+- **Concurrent orders**: Up to 3 orders in transit simultaneously
 
-### PPO Training
+### PPO Training Pipeline
 
-Uses stable-baselines3's PPO implementation with:
+- **Architecture**: 128x128 MLP with Tanh activations
+- **Learning rate**: Linear schedule (3e-4 → 0)
+- **4 parallel environments** for sample diversity
+- **Reward scaling**: Raw costs × 0.001 to keep value targets in a learnable range
+- **Baselines**: (s,S) policy (industry standard), fixed reorder point, naive periodic
+- **Automated plotting**: Inventory trajectories and policy comparison charts
 
-- MlpPolicy (64×64 hidden layers with Tanh activation)
-- Learning rate: 3e-4, batch size: 64, GAE lambda: 0.95
-- Entropy coefficient: 0.01 for exploration
-- Reward scaling (×0.001) for stable value function learning
-
-### MCP Server
-
-Four tools exposed via the Model Context Protocol:
+### MCP Server (4 Tools)
 
 | Tool | Purpose |
 |------|---------|
@@ -181,30 +189,29 @@ Four tools exposed via the Model Context Protocol:
 | `check_demand_forecast` | Forecast demand with trend and confidence intervals |
 | `place_order` | Execute order with validation and confirmation |
 
-Three simulated suppliers with distinct trade-off profiles:
-- **ReliaCorp** (SUP-001): Premium, fast, 98% reliable
-- **BudgetSupply** (SUP-002): Cheap, slow, 82% reliable
-- **FlexiSource** (SUP-003): Balanced mid-range, 91% reliable
+Three simulated suppliers with distinct profiles:
+- **ReliaCorp** (SUP-001): Premium ($3.50), 3-day delivery, 98% reliable
+- **BudgetSupply** (SUP-002): Budget ($1.80), 8-day delivery, 82% reliable
+- **FlexiSource** (SUP-003): Balanced ($2.50), 5-day delivery, 91% reliable
 
 ### LLM Orchestrator
 
-Claude-based agent that:
-
-1. Receives the RL policy's action and environment state
-2. Calls MCP tools to verify inventory, check forecasts, compare quotes
-3. Selects the optimal supplier based on urgency, cost, and reliability
-4. Places the order (or confirms waiting is safe)
-5. Returns a structured decision log with full reasoning trace
+Claude-based agent with urgency-aware decision logic:
+- CRITICAL inventory (<5 days supply): Prioritize speed, pick ReliaCorp
+- LOW inventory (5-10 days): Prioritize reliability, avoid BudgetSupply
+- ADEQUATE inventory (10-15 days): Optimize for cost
+- HIGH inventory (>15 days): Only order if price is unusually good
+- Can override RL WAIT decisions when stockout risk is detected
 
 ## Key Design Decisions
 
-**Why PPO?** Stable policy gradient method that handles discrete action spaces well. The clipped objective prevents destructive updates during training on stochastic environments.
+**Why PPO?** Stable policy gradient method with clipped objective. Handles discrete action spaces and stochastic environments well. The linear LR schedule enables convergence without overshooting.
 
-**Why separate RL and LLM?** The RL policy learns temporal patterns (when to order) from simulation data — something LLMs can't do from a single prompt. The LLM handles the contextual reasoning (which supplier, risk assessment) that RL can't express.
+**Why separate RL and LLM?** The RL policy learns temporal patterns (when to order) from 2M+ simulated steps — impossible for an LLM from a single prompt. The LLM handles contextual reasoning (which supplier, risk assessment) that RL can't express as a numerical signal.
 
-**Why MCP?** The Model Context Protocol provides a standardized tool interface that works with any MCP-compatible LLM client. The tools are both callable in-process (for the demo) and as a standalone MCP server.
+**Why 10D observations?** The v1 (6D) observation lacked critical signals. Adding inventory position, days-of-supply, and seasonal phase features gave the policy the information it needs to time orders optimally.
 
-**Why reward scaling?** Raw procurement costs (~$1000/step) create value targets too large for the neural network. Scaling by 0.001 keeps gradients in a learnable range without changing the optimal policy.
+**Why MCP?** The Model Context Protocol provides a standardized tool interface. Tools work both in-process (for the demo) and as a standalone MCP server for integration with any MCP-compatible client.
 
 ## License
 

@@ -218,7 +218,7 @@ def main():
     model_path = MODELS_DIR / "ppo_procurement_best.zip"
     if not model_path.exists():
         print(f"No trained model found at {model_path}")
-        print("Train first: python -m training.train_ppo --no-wandb --timesteps 50000")
+        print("Train first: python -m training.train_ppo --no-wandb")
         return
 
     print_header("ProcureAI — RL-Guided Procurement Pipeline")
