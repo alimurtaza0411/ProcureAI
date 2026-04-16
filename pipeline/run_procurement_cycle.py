@@ -202,7 +202,27 @@ def main():
     parser.add_argument(
         "--no-llm",
         action="store_true",
-        help="Run RL-only mode (no Claude API needed)",
+        help="Run RL-only mode (no LLM needed)",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="claude",
+        choices=["claude", "langgraph"],
+        help="LLM backend: 'claude' (Anthropic API) or 'langgraph' (Ollama/local)",
+    )
+    parser.add_argument(
+        "--provider",
+        type=str,
+        default="ollama",
+        choices=["ollama", "anthropic"],
+        help="LangGraph LLM provider (default: ollama)",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Model name for LangGraph backend (e.g., 'llama3.1', 'mistral')",
     )
     parser.add_argument(
         "--steps-between",
@@ -234,8 +254,26 @@ def main():
     if args.no_llm:
         print_header("Running RL-Only Mode")
         decisions = run_rl_only_cycle(model, env, n_steps=args.cycles)
+    elif args.backend == "langgraph":
+        # --- LangGraph orchestrator (Ollama / local LLMs) ---
+        from dotenv import load_dotenv
+        load_dotenv()
+        from orchestrator.langgraph_agent import LangGraphProcurementAgent
+
+        model_name = args.model or ("llama3.1" if args.provider == "ollama" else "claude-sonnet-4-20250514")
+        orchestrator = LangGraphProcurementAgent(
+            provider=args.provider, model=model_name,
+        )
+        print(f"  LangGraph Orchestrator ready ({args.provider}/{model_name})")
+
+        print_header(f"Running {args.cycles} Procurement Cycles (LangGraph)")
+        decisions = run_full_pipeline(
+            model, env, orchestrator,
+            n_cycles=args.cycles,
+            steps_between_decisions=args.steps_between,
+        )
     else:
-        # --- Initialize LLM orchestrator ---
+        # --- Claude-native orchestrator ---
         from dotenv import load_dotenv
         load_dotenv()
 
@@ -243,12 +281,13 @@ def main():
         if not api_key:
             print("\n  ERROR: ANTHROPIC_API_KEY not set.")
             print("  Set it in .env or run with --no-llm for RL-only mode.")
+            print("  Or use --backend langgraph --provider ollama for local LLMs.")
             return
 
         orchestrator = ProcurementOrchestrator(api_key=api_key)
-        print(f"  LLM Orchestrator ready (model: {orchestrator.model})")
+        print(f"  Claude Orchestrator ready (model: {orchestrator.model})")
 
-        print_header(f"Running {args.cycles} Procurement Cycles")
+        print_header(f"Running {args.cycles} Procurement Cycles (Claude)")
         decisions = run_full_pipeline(
             model, env, orchestrator,
             n_cycles=args.cycles,

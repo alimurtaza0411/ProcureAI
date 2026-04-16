@@ -85,7 +85,8 @@ ProcureAI/
 │   ├── server.py                # MCP server with 4 procurement tools
 │   └── simulated_data.py        # Supplier/inventory simulation backend
 ├── orchestrator/
-│   └── agent.py                 # Claude LLM orchestrator with tool-use
+│   ├── agent.py                 # Claude-native orchestrator (Anthropic SDK)
+│   └── langgraph_agent.py       # LangGraph orchestrator (Ollama / local LLMs)
 ├── pipeline/
 │   └── run_procurement_cycle.py # End-to-end demo pipeline
 ├── models/                      # Saved PPO checkpoints
@@ -99,7 +100,8 @@ ProcureAI/
 ### Prerequisites
 
 - Python 3.10+ (3.13 recommended)
-- Anthropic API key (for LLM orchestrator)
+- **Option A**: Anthropic API key (for Claude orchestrator)
+- **Option B**: [Ollama](https://ollama.ai) installed (for local LLM orchestrator — free, no API key)
 - W&B account (optional, for training visualization)
 
 ### Installation
@@ -115,7 +117,21 @@ pip install -r requirements.txt
 pip install tqdm rich
 
 cp .env.example .env
-# Edit .env with your ANTHROPIC_API_KEY
+# Edit .env with your ANTHROPIC_API_KEY (only needed for Claude backend)
+```
+
+### Setting Up Ollama (for Local LLM)
+
+```bash
+# Install Ollama (macOS)
+brew install ollama
+
+# Pull a model with tool-calling support
+ollama pull llama3.1          # 8B, good tool-calling
+ollama pull qwen2.5           # 7B, strong tool-use
+ollama pull mistral           # 7B, fast
+
+# Ollama runs automatically — no API key needed
 ```
 
 ## Usage
@@ -145,10 +161,16 @@ Training produces:
 ### 2. Run the Full Pipeline (RL + LLM + MCP)
 
 ```bash
-# Full pipeline: PPO → Claude → MCP Tools
-python -m pipeline.run_procurement_cycle --cycles 5
+# --- Claude backend (requires ANTHROPIC_API_KEY in .env) ---
+python -m pipeline.run_procurement_cycle --backend claude --cycles 5
 
-# RL-only mode (no API key needed)
+# --- LangGraph + Ollama (local, free, no API key) ---
+python -m pipeline.run_procurement_cycle --backend langgraph --provider ollama --model llama3.1
+
+# --- LangGraph + Claude (uses LangChain's Anthropic adapter) ---
+python -m pipeline.run_procurement_cycle --backend langgraph --provider anthropic
+
+# --- RL-only mode (no LLM needed at all) ---
 python -m pipeline.run_procurement_cycle --no-llm --cycles 10
 ```
 
@@ -194,9 +216,32 @@ Three simulated suppliers with distinct profiles:
 - **BudgetSupply** (SUP-002): Budget ($1.80), 8-day delivery, 82% reliable
 - **FlexiSource** (SUP-003): Balanced ($2.50), 5-day delivery, 91% reliable
 
-### LLM Orchestrator
+### LLM Orchestrator (Dual Backend)
 
-Claude-based agent with urgency-aware decision logic:
+Two orchestrator implementations with the same interface:
+
+**Claude-native** (`orchestrator/agent.py`): Uses Anthropic SDK directly. Lower latency, native tool-use protocol.
+
+**LangGraph** (`orchestrator/langgraph_agent.py`): Uses LangChain + LangGraph for a stateful agent graph. Supports swappable LLM backends:
+
+```
+┌──────────┐     tool calls     ┌───────────┐
+│  Agent   │ ──────────────────>│   Tools   │
+│  (LLM)   │ <──────────────────│  (4 MCP)  │
+└────┬─────┘    tool results    └───────────┘
+     │ final answer
+     ▼
+┌──────────┐
+│  Output  │
+└──────────┘
+```
+
+| Provider | Models | Cost | Speed |
+|----------|--------|------|-------|
+| Ollama (local) | llama3.1, mistral, qwen2.5 | Free | Fast (no network) |
+| Anthropic (cloud) | Claude Sonnet/Opus | API cost | Fast |
+
+Both backends share urgency-aware decision logic:
 - CRITICAL inventory (<5 days supply): Prioritize speed, pick ReliaCorp
 - LOW inventory (5-10 days): Prioritize reliability, avoid BudgetSupply
 - ADEQUATE inventory (10-15 days): Optimize for cost
@@ -210,6 +255,8 @@ Claude-based agent with urgency-aware decision logic:
 **Why separate RL and LLM?** The RL policy learns temporal patterns (when to order) from 2M+ simulated steps — impossible for an LLM from a single prompt. The LLM handles contextual reasoning (which supplier, risk assessment) that RL can't express as a numerical signal.
 
 **Why 10D observations?** The v1 (6D) observation lacked critical signals. Adding inventory position, days-of-supply, and seasonal phase features gave the policy the information it needs to time orders optimally.
+
+**Why LangGraph?** The LangGraph orchestrator decouples the agent logic from the LLM provider. This means you can run the full pipeline with a local Ollama model (free, private, offline) or swap in any LangChain-compatible model without changing the tool-calling graph. The agent→tools→agent loop is the same architecture as the Claude-native version, just expressed as a compiled state graph.
 
 **Why MCP?** The Model Context Protocol provides a standardized tool interface. Tools work both in-process (for the demo) and as a standalone MCP server for integration with any MCP-compatible client.
 
